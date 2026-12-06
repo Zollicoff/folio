@@ -263,9 +263,9 @@ FocusScope {
     // from: past the hidden ones and their separators.
     readonly property int hiddenWidth: ancestorWidth(hidden)
     readonly property int hereStart: ancestorWidth(trail.count)
-    readonly property int previewStart: {
+    function alignedStart(rightWidth) {
         let start = hereStart
-        const available = flick.width - here.width - 1 - minDetailsWidth
+        const available = flick.width - here.width - 1 - rightWidth
         for (let i = trail.count - 1; i >= hidden; --i) {
             const next = start - widthFor(trail.get(i).path) - 1
             if (hereStart - next > available) break
@@ -273,6 +273,7 @@ FocusScope {
         }
         return start
     }
+    readonly property int previewStart: alignedStart(minDetailsWidth)
     function currentFrom() {
         const most = Math.max(0, flick.contentWidth - flick.width)
         return view.LayoutMirroring.enabled ? Math.max(0, most - flick.contentX) : Math.max(0, flick.contentX)
@@ -292,11 +293,16 @@ FocusScope {
     }
     // Logical offset from the leading edge that shows `here` and its
     // right-hand slot. When a preview pane can appear beside `here`, align
-    // to whole column boundaries with room for `minDetailsWidth` so alternating
-    // between a folder, a file, and empty space keeps `here` stationary.
+    // to whole column boundaries with room for at least `minDetailsWidth` (or
+    // a widened selected child folder) so alternating between a folder, a file,
+    // and empty space keeps `here` stationary without clipping widened folders.
     function targetFrom() {
-        if (view.hasDetails)
-            return previewStart
+        if (view.hasDetails) {
+            const right = view.selected.isDir === true
+                ? Math.max(minDetailsWidth, widthFor(view.selected.path))
+                : minDetailsWidth
+            return alignedStart(right)
+        }
         return Math.min(view.hereStart, Math.max(view.hiddenWidth, view.hereStart + here.width + 1 + rightSlot() - flick.width))
     }
     function setFrom(from) {

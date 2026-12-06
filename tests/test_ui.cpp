@@ -3874,6 +3874,241 @@ private slots:
         QCOMPARE(freshWidth.toInt(), original);
     }
 
+    void columnsRevealWidenedChildFolder_data()
+    {
+        QTest::addColumn<bool>("mirrored");
+        QTest::newRow("ltr") << false;
+        QTest::newRow("rtl") << true;
+    }
+
+    void columnsRevealWidenedChildFolder()
+    {
+        QFETCH(bool, mirrored);
+        QTemporaryDir home;
+        QVERIFY(home.isValid());
+        const QString dirA = home.filePath("a");
+        const QString dirB = home.filePath("a/b");
+        const QString dirC = home.filePath("a/b/c");
+        const QString dirNormal = home.filePath("a/b/c/normal");
+        const QString dirWide = home.filePath("a/b/c/wide");
+        const QString fileNote = home.filePath("a/b/c/note.txt");
+        QVERIFY(QDir().mkpath(dirNormal));
+        QVERIFY(QDir().mkpath(dirWide));
+        write(home.filePath("a/b/c/normal/leaf.txt"), "n");
+        write(home.filePath("a/b/c/wide/leaf.txt"), "w");
+        write(fileNote, "note");
+
+        Backend backend(home.path());
+        backend.navigate(dirWide);
+        QTRY_COMPARE(backend.folder()->rowCount(), 1);
+
+        Theme theme(home.filePath("theme"));
+        QCOMPARE(theme.textScale(), 1.0);
+        FileOps fileOps;
+        Translator translator(home.filePath("language"), home.path());
+        Thumbnails thumbnails(home.filePath("cache"), {home.filePath("none")});
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("fileOps", &fileOps);
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("places", QVariantMap{{"devices", QVariantList()}, {"home", home.path()}});
+        engine.rootContext()->setContextProperty("plugins", QVariantMap{{"views", QVariantMap{}}});
+        engine.rootContext()->setContextProperty("chooser", static_cast<QObject *>(nullptr));
+        engine.addImageProvider("thumb", new ThumbnailProvider(&thumbnails));
+
+        QQmlComponent component(&engine);
+        component.setData(R"(
+            import QtQuick
+            Window {
+                id: win
+                property bool mirrored
+                width: 1089; height: 500; visible: true
+                property alias cursor: columns.currentIndex
+                QtObject {
+                    id: mockPane
+                    readonly property var current: columns.selected
+                    readonly property bool inTrash: false
+                    readonly property int currentIndex: columns.currentIndex
+                    readonly property var paneBackend: backend
+                    readonly property var paneFileOps: QtObject {
+                        signal modesChanged(var paths)
+                        function appsFor() { return [] }
+                        function defaultAppName() { return "" }
+                    }
+                }
+                Item {
+                    anchors.fill: parent
+                    LayoutMirroring.enabled: win.mirrored
+                    LayoutMirroring.childrenInherit: true
+                    FolderColumns {
+                        id: columns
+                        objectName: "columns"
+                        anchors.fill: parent
+                        detailsPane: mockPane
+                    }
+                }
+            }
+        )", QUrl::fromLocalFile(sourceFolder() + "/ColumnsWidenedChildTest.qml"));
+        std::unique_ptr<QObject> root(component.createWithInitialProperties({{"mirrored", mirrored}}));
+        QVERIFY2(root, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(root.get());
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        auto *columns = window->findChild<QQuickItem *>("columns");
+        QVERIFY(columns);
+
+        const auto findList = [&](const QString &path) -> QQuickItem * {
+            QQuickItem *found = nullptr;
+            std::function<void(QQuickItem *)> walk = [&](QQuickItem *item) {
+                if (found)
+                    return;
+                if (item->inherits("QQuickListView")) {
+                    auto *model = qobject_cast<FolderModel *>(item->property("model").value<QObject *>());
+                    if (model && model->path() == path) {
+                        found = item;
+                        return;
+                    }
+                }
+                for (QQuickItem *child : item->childItems())
+                    walk(child);
+            };
+            walk(columns);
+            return found;
+        };
+        const auto findRow = [&](QQuickItem *list, const QString &path) -> QQuickItem * {
+            return findVisibleItem(list, [&](QQuickItem *item) {
+                return item->property("path").toString() == path && item->height() > 0;
+            });
+        };
+        const auto xInColumns = [&](QQuickItem *item) {
+            return item->mapToItem(columns, QPointF(0, 0)).x();
+        };
+        const auto detailsItem = [&]() -> QQuickItem * {
+            return columns->property("details").value<QQuickItem *>();
+        };
+
+        // Widen `wide` from 260 px to 400 px while it is the active column, leaving
+        // neighboring folders at their default 260 px width.
+        QQuickItem *wideHere = nullptr;
+        QTRY_VERIFY((wideHere = findList(dirWide)) != nullptr);
+        QTRY_COMPARE(wideHere->width(), 260.0);
+        const QPoint dragStart = wideHere->mapToScene(QPointF(mirrored ? -0.5 : wideHere->width() + 0.5, 50)).toPoint();
+        const QPoint dragEnd = dragStart + QPoint(mirrored ? -140 : 140, 0);
+        QTest::mouseMove(window, dragStart);
+        QTRY_COMPARE(window->cursor().shape(), Qt::SizeHorCursor);
+        QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, dragStart);
+        QTest::mouseMove(window, dragEnd);
+        QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, dragEnd);
+        QTRY_COMPARE(wideHere->width(), 400.0);
+
+        // Navigate back to `a/b/c` and snap so `previewStart` shows two ancestors
+        // (`a` and `b`) plus `c`, leaving 306 px for the trailing column in 1089 px.
+        backend.navigate(dirC);
+        QTRY_COMPARE(backend.folder()->rowCount(), 3);
+        QQuickItem *here = nullptr;
+        QTRY_VERIFY((here = findList(dirC)) != nullptr);
+        QCOMPARE(here->width(), 260.0);
+        QVERIFY(QMetaObject::invokeMethod(columns, "revealEnd", Q_ARG(QVariant, true)));
+
+        QQuickItem *ancA = nullptr;
+        QQuickItem *ancB = nullptr;
+        QTRY_VERIFY((ancA = findList(dirA)) != nullptr);
+        QTRY_VERIFY((ancB = findList(dirB)) != nullptr);
+        QCOMPARE(ancA->width(), 260.0);
+        QCOMPARE(ancB->width(), 260.0);
+        QTRY_VERIFY2(xInColumns(ancA) >= -0.5 && xInColumns(ancA) + ancA->width() <= 1089.5,
+                     qPrintable(QString("initial ancA=[%1,%2]").arg(xInColumns(ancA)).arg(xInColumns(ancA) + ancA->width())));
+
+        QQuickItem *normalRow = nullptr;
+        QQuickItem *wideRow = nullptr;
+        QQuickItem *fileRow = nullptr;
+        QTRY_VERIFY((normalRow = findRow(here, dirNormal)) != nullptr);
+        QTRY_VERIFY((wideRow = findRow(here, dirWide)) != nullptr);
+        QTRY_VERIFY((fileRow = findRow(here, fileNote)) != nullptr);
+
+        // Normal folder (260 px), file preview (306 px), and empty space all fit
+        // beside `a` and `b` and keep `here` stationary.
+        clickItem(window, normalRow);
+        QTRY_COMPARE(backend.folder()->selectedPaths(), QStringList({dirNormal}));
+        const qreal previewX = xInColumns(here);
+        QTRY_COMPARE(previewX, mirrored ? 1089.0 - 3 * 261.0 + 1.0 : 2 * 261.0);
+
+        clickItem(window, fileRow);
+        QTRY_VERIFY(detailsItem() && detailsItem()->isVisible());
+        QCOMPARE(detailsItem()->width(), 306.0);
+        QCOMPARE(xInColumns(here), previewX);
+
+        const QPoint emptyPt = here->mapToScene(QPointF(here->width() / 2, here->height() - 40)).toPoint();
+        QTest::mouseClick(window, Qt::LeftButton, {}, emptyPt);
+        QTRY_COMPARE(root->property("cursor").toInt(), -1);
+        QCOMPARE(xInColumns(here), previewX);
+
+        // Selecting the previously widened child folder (400 px) must scroll so
+        // both `here` and the 400 px child column are completely visible without
+        // clipping an ancestor beside the leading edge.
+        clickItem(window, wideRow);
+        QTRY_COMPARE(backend.folder()->selectedPaths(), QStringList({dirWide}));
+        QQuickItem *insideWide = nullptr;
+        QTRY_VERIFY((insideWide = findList(dirWide)) != nullptr);
+        QTRY_COMPARE(insideWide->width(), 400.0);
+        QTRY_VERIFY2(xInColumns(here) >= -0.5 && xInColumns(here) + here->width() <= 1089.5,
+                     qPrintable(QString("here=[%1,%2] in [0,1089]").arg(xInColumns(here)).arg(xInColumns(here) + here->width())));
+        QTRY_VERIFY2(xInColumns(insideWide) >= -0.5 && xInColumns(insideWide) + insideWide->width() <= 1089.5,
+                     qPrintable(QString("insideWide=[%1,%2] in [0,1089]").arg(xInColumns(insideWide)).arg(xInColumns(insideWide) + insideWide->width())));
+        QTRY_VERIFY2(xInColumns(ancB) >= -0.5 && xInColumns(ancB) + ancB->width() <= 1089.5,
+                     qPrintable(QString("ancB=[%1,%2] in [0,1089]").arg(xInColumns(ancB)).arg(xInColumns(ancB) + ancB->width())));
+        if (mirrored)
+            QTRY_VERIFY2(xInColumns(ancA) >= 1089.0 - 0.5,
+                         qPrintable(QString("rtl ancA clipped at x=%1").arg(xInColumns(ancA))));
+        else
+            QTRY_VERIFY2(xInColumns(ancA) + ancA->width() <= 0.5,
+                         qPrintable(QString("ltr ancA clipped at right=%1").arg(xInColumns(ancA) + ancA->width())));
+
+        // Once scrolled to fit the widened child, alternating between the file,
+        // empty space, a default-width folder, and the widened folder keeps `here`
+        // stationary and lets the preview pane fill edge-to-edge.
+        const qreal shiftedX = xInColumns(here);
+        clickItem(window, fileRow);
+        QTRY_VERIFY(detailsItem() && detailsItem()->isVisible());
+        QCOMPARE(xInColumns(here), shiftedX);
+        QCOMPARE(detailsItem()->width(), 1089.0 - 2.0 * 261.0);
+
+        const QPoint shiftedEmptyPt = here->mapToScene(QPointF(here->width() / 2, here->height() - 40)).toPoint();
+        QTest::mouseClick(window, Qt::LeftButton, {}, shiftedEmptyPt);
+        QTRY_COMPARE(root->property("cursor").toInt(), -1);
+        QCOMPARE(xInColumns(here), shiftedX);
+
+        clickItem(window, normalRow);
+        QTRY_COMPARE(backend.folder()->selectedPaths(), QStringList({dirNormal}));
+        QCOMPARE(xInColumns(here), shiftedX);
+
+        clickItem(window, wideRow);
+        QTRY_COMPARE(backend.folder()->selectedPaths(), QStringList({dirWide}));
+        QCOMPARE(xInColumns(here), shiftedX);
+        QTRY_VERIFY2(xInColumns(insideWide) >= -0.5 && xInColumns(insideWide) + insideWide->width() <= 1089.5,
+                     qPrintable(QString("reselected insideWide=[%1,%2]").arg(xInColumns(insideWide)).arg(xInColumns(insideWide) + insideWide->width())));
+
+        // Snapping on viewport resize keeps both `here` and the widened child fully
+        // visible whenever they fit together (1089 px and 700 px), and keeps `here`
+        // anchored at the leading edge when they no longer fit together (600 px).
+        window->resize(1088, 500);
+        QTRY_VERIFY2(xInColumns(here) >= -0.5 && xInColumns(here) + here->width() <= 1088.5,
+                     qPrintable(QString("1088 here=[%1,%2]").arg(xInColumns(here)).arg(xInColumns(here) + here->width())));
+        QTRY_VERIFY2(xInColumns(insideWide) >= -0.5 && xInColumns(insideWide) + insideWide->width() <= 1088.5,
+                     qPrintable(QString("1088 insideWide=[%1,%2]").arg(xInColumns(insideWide)).arg(xInColumns(insideWide) + insideWide->width())));
+
+        window->resize(700, 500);
+        QTRY_VERIFY2(xInColumns(here) >= -0.5 && xInColumns(here) + here->width() <= 700.5,
+                     qPrintable(QString("700 here=[%1,%2]").arg(xInColumns(here)).arg(xInColumns(here) + here->width())));
+        QTRY_VERIFY2(xInColumns(insideWide) >= -0.5 && xInColumns(insideWide) + insideWide->width() <= 700.5,
+                     qPrintable(QString("700 insideWide=[%1,%2]").arg(xInColumns(insideWide)).arg(xInColumns(insideWide) + insideWide->width())));
+
+        window->resize(600, 500);
+        QTRY_VERIFY2(mirrored ? qAbs(xInColumns(here) + here->width() - 600.0) < 1.0
+                              : qAbs(xInColumns(here)) < 1.0,
+                     qPrintable(QString("600 here=[%1,%2]").arg(xInColumns(here)).arg(xInColumns(here) + here->width())));
+    }
+
     void helpOverlayFitsWithoutTruncationAndScrollsWhenCompact()
     {
         QTemporaryDir dir;
